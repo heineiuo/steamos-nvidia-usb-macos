@@ -1,0 +1,17 @@
+# Lima instance used to build 28allday/steamos-nvidia-installer on Apple Silicon.
+# __ARCH_IMAGE__ is replaced with the local path of the Arch Linux ARM cloud
+# image by steamos-nvidia-usb-macos.sh (the image is downloaded with curl
+# first because limactl's own downloader does not resume).
+minimumLimaVersion: 1.1.0
+base:
+- template://_default/mounts
+images:
+- location: "__ARCH_IMAGE__"
+  arch: aarch64
+cpus: 4
+memory: 8GiB
+disk: 80GiB
+vmType: vz
+rosetta:
+  enabled: true
+  binfmt: true
