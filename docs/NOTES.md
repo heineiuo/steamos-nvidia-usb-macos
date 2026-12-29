@@ -1,21 +1,23 @@
-# Notes — 踩坑与原理记录
+# Notes — pitfalls and how things work
 
-这份文档记录把 `28allday/steamos-nvidia-installer` 搬到 macOS（Apple Silicon）时实际遇到的现象与解决办法，数据来自 2026-12-29 在 macOS 27.3.1 / Apple M1 / 16 GB 上的一次完整实测。
+**English** | [简体中文](NOTES_zh.md)
 
-## 1. 虚拟机：为什么是 Arch Linux ARM + vz + Rosetta
+This document records what actually happened when moving `28allday/steamos-nvidia-installer` to macOS (Apple Silicon) and how each issue was solved. The measurements come from one complete run on 2026-12-29 on macOS 27.3.1 / Apple M1 / 16 GB.
 
-- 上游脚本要 Linux + root（loop 设备、mount、overlayfs、chroot），Mac 上没有。
-- 备选方案是用 QEMU TCG 跑完整 x86_64 虚拟机（原生 chroot，无需 Rosetta），但 NVIDIA 内核模块编译在 TCG 下会慢到不可用；SteamOS 镜像里只有用户态是 x86_64，用 **aarch64 虚拟机 + Rosetta binfmt** 是快得多的路。
-- Lima 自带 `template://archlinux` 在 aarch64 上指向 2022 年的 `mcginty/arch-boxes-arm` 云镜像。实测在 `vz` 下实例启动后立即停止（`vz driver state stopped`，`serialv.log` 为空）。
-- 改用 [SuperGregM/archlinux-arm-lima](https://github.com/SuperGregM/archlinux-arm-lima) 每月构建的 Arch Linux ARM aarch64 云镜像（cloud-init + sshd + systemd-networkd），在 `vz` 下 20 多秒启动完成。
-- Lima 1.2.1 自带下载器下载 GitHub release 时中途报 `unexpected EOF`，所以脚本先用 `curl -C - --retry` 把云镜像下到本地，再让 Lima 从本地路径加载。
-- Lima 第一次 `limactl create` 会顺带下载 nerdctl（用于 containerd 集成）；本项目不用容器，可以忽略。
+## 1. The VM: why Arch Linux ARM + vz + Rosetta
 
-虚拟机配置（`lima/archlinux-arm.yaml`）：`cpus: 4`、`memory: 8GiB`、`disk: 80GiB`、`vmType: vz`、`rosetta: {enabled: true, binfmt: true}`、默认挂载（`~` 只读 + `/tmp/lima` 可写）。
+- The upstream script needs Linux + root (loop devices, mount, overlayfs, chroot), which macOS does not have.
+- The alternative is a full x86_64 VM under QEMU TCG (native chroot, no Rosetta), but compiling the NVIDIA kernel module under TCG is unusably slow. Only the user space inside the SteamOS image is x86_64, so **an aarch64 VM + Rosetta binfmt** is much faster.
+- Lima's bundled `template://archlinux` points to the 2022 `mcginty/arch-boxes-arm` cloud image on aarch64. Under `vz` the instance stopped right after start (`vz driver state stopped`, `serialv.log` empty).
+- Switched to the monthly Arch Linux ARM aarch64 cloud image from [SuperGregM/archlinux-arm-lima](https://github.com/SuperGregM/archlinux-arm-lima) (cloud-init + sshd + systemd-networkd). It boots under `vz` in about 20 seconds.
+- Lima 1.2.1's own downloader hit `unexpected EOF` mid-way on the GitHub release asset, so the script first downloads the cloud image with `curl -C - --retry` to a local file and lets Lima load it from that path.
+- The first `limactl create` also downloads nerdctl (for the containerd integration); this project does not use containers, so it can be ignored.
 
-## 2. Rosetta 与 chroot 里的 `/proc`
+VM configuration (`lima/archlinux-arm.yaml`): `cpus: 4`, `memory: 8GiB`, `disk: 80GiB`, `vmType: vz`, `rosetta: {enabled: true, binfmt: true}`, default mounts (`~` read-only + `/tmp/lima` writable).
 
-Lima 在配有 `--rosetta` 的 vz 实例里注册 binfmt：
+## 2. Rosetta and `/proc` inside the chroot
+
+With `--rosetta` on a vz instance, Lima registers a binfmt handler:
 
 ```
 $ cat /proc/sys/fs/binfmt_misc/rosetta
@@ -26,9 +28,9 @@ offset 0
 magic 7f454c4602010100000000000000000002003e00
 ```
 
-- 在 VM 里直接运行 x86_64 静态 busybox：正常（打印 `x86_64`）。
-- 在 overlayed 的构建 chroot 里跑 `pacman` / `gcc` / `dkms`：正常——因为上游脚本给 overlay chroot 挂了 `/proc`、`/sys`、`/dev`。
-- 但上游脚本最后对**镜像 rootfs 本身**（`$MNT`，没有挂 `/proc`）执行：
+- Running a static x86_64 busybox directly in the VM: works (prints `x86_64`).
+- Running `pacman` / `gcc` / `dkms` inside the overlayed build chroot: works — upstream mounts `/proc`, `/sys`, `/dev` for that chroot.
+- But upstream later runs, against the **image rootfs itself** (`$MNT`, with no `/proc` mounted):
 
   ```
   chroot "$MNT" depmod "$KVER"
@@ -37,41 +39,41 @@ magic 7f454c4602010100000000000000000002003e00
   chroot "$MNT" readlink -f /usr/bin/steam
   ```
 
-  第一个 `chroot "$MNT" depmod` 立即失败：
+  The first `chroot "$MNT" depmod` fails immediately:
 
   ```
   rosetta error: Unable to open /proc/self/exe: 2
    ./steamos-nvidia-installer.sh: line 551: 28591 Trace/breakpoint trap (core dumped) chroot "$MNT" depmod "$KVER"
   ```
 
-- 最小复现：只有静态 x86_64 busybox 的 chroot 里，不挂 proc → 同样报错（退出码 133/SIGTRAP）；`mount -t proc proc $ROOT/proc` 之后 → 正常。
-- 所以 `lima/patch-installer.py` 做两处插入（在 `log "Running depmod + ldconfig in the image"` 之后给它挂 `proc`/`sys`/`dev`，在 `btrfs property set "$MNT" ro true` 之前卸载），幂等，且在 x86_64 主机上无副作用。
-- 踩坑：挂载 `$MNT/dev`、`$MNT/sys` 用 `mount --rbind` + `--make-rslave`，清理时用 `umount -R`（和上游 overlay chroot 的清理一致）。
-- 上游脚本的 resume 逻辑（overlay upper 里已有 nvidia.ko、`pacman -Q nvidia-utils` 版本匹配）在修复后重跑时生效，第二次运行直接跳过 15 分钟的 DKMS 编译。
+- Minimal reproduction: in a chroot containing only the static x86_64 busybox, without proc mounted → the same error (exit code 133/SIGTRAP); after `mount -t proc proc $ROOT/proc` → works.
+- So `lima/patch-installer.py` makes two insertions (mount `proc`/`sys`/`dev` after `log "Running depmod + ldconfig in the image"`, unmount them before `btrfs property set "$MNT" ro true`). It is idempotent and harmless on x86_64 hosts.
+- Detail: `$MNT/dev` and `$MNT/sys` are mounted with `mount --rbind` + `--make-rslave` and cleaned up with `umount -R` (same as upstream's overlay chroot cleanup).
+- Upstream's resume logic (an existing nvidia.ko in the overlay upper plus a matching `pacman -Q nvidia-utils` version) kicks in when rerunning after the fix: the second run skips the ~15 minute DKMS compile.
 
-### 实际耗时（Rosetta，M1，4 vCPU）
+### Actual timings (Rosetta, M1, 4 vCPU)
 
-| 阶段 | 时间 |
+| Phase | Time |
 |---|---|
-| 拉取/安装 nvidia 包（约 490 MB）+ 镜像 glibc 扫描 | 1–2 分钟 |
-| chroot keyring + headers + dkms 安装 | ~1 分钟 |
-| DKMS 编译 nvidia-open 620.85.02（其中内核 conftest 检查约 300 秒，约 1 项/秒） | ~15 分钟 |
-| 拷贝驱动 payload（约 1.6 GB 写入 btrfs zstd） | 1–2 分钟 |
-| 打补丁/收尾/校验 | <1 分钟 |
-| 第二次运行（复用 overlay，仅拷贝 + payload） | ~2.5 分钟 |
+| Fetching/installing nvidia packages (~490 MB) + image glibc scan | 1–2 min |
+| chroot keyring + headers + dkms install | ~1 min |
+| DKMS build of nvidia-open 620.85.02 (of which ~300 s are kernel conftest checks, ~1 per second) | ~15 min |
+| Copying the driver payload (~1.6 GB written into btrfs zstd) | 1–2 min |
+| Patch/finish/sanity checks | <1 min |
+| Second run (reuses overlay: copy + payload only) | ~2.5 min |
 
-## 3. macOS TCC：「Operation not permitted」写 `/dev/rdisk*`
+## 3. macOS TCC: "Operation not permitted" writing `/dev/rdisk*`
 
-现象：即使以 root 运行，写 U 盘仍失败：
+Symptom: writing the USB drive fails even as root:
 
 ```
 dd: /dev/rdisk4: Operation not permitted
 ```
 
-排查记录：
+Investigation:
 
-- `python3` 在 root 下对 `/dev/rdisk4`、`/dev/disk4` 的 `O_RDONLY` / `O_WRONLY` / `O_RDWR` 全部 `EPERM`——连只读都不行。
-- 统一日志给出真正原因（`/usr/bin/log show --info`）：
+- As root, `python3` on `/dev/rdisk4` and `/dev/disk4` gets `EPERM` for `O_RDONLY` / `O_WRONLY` / `O_RDWR` — even read-only is denied.
+- The unified log has the real reason (`/usr/bin/log show --info`):
 
   ```
   kernel: System Policy: Python(45921) deny(1) file-read-data /dev/rdisk4
@@ -80,26 +82,26 @@ dd: /dev/rdisk4: Operation not permitted
   kernel: System Policy: dd(45931) deny(1) file-write-data /dev/rdisk4
   ```
 
-  即 TCC 的 System Policy，而不是 Unix 权限位（用户不在 `operator` 组只影响非 root 的 `EACCES`）。
-- 通过 `osascript` 的 `do shell script ... with administrator privileges` 拿到的 root 进程同样被拒：TCC 按「责任进程」（发起请求的 app，而不是 binary）判定。
-- 查 TCC 数据库（`/Library/Application Support/com.apple.TCC/TCC.db`，系统库）中 `kTCCServiceSystemPolicyAllFiles` 的授权，发现 **`com.apple.Terminal` 已是 allowed（auth_value=2）**。
-- 于是把同一段 `sudo dd ...` 放进 **Terminal.app** 窗口里跑：成功。日志显示 `id` 为 `uid=0(root)`，`/dev/rdisk4` 的 `RDONLY/WRONLY/RDWR` 全部 OK。
-- 另外一个 TCC 坑：root 子进程读 `~/Downloads/...img` 也报 `Operation not permitted`（Downloads 是受保护目录）。解决：`cp -c`（APFS clone，瞬间且不占额外空间）到 `/Users/Shared/` 之后再写。（本项目里由 Terminal 里的 root 脚本直接读 `~/Downloads` 不会被拦，因为 Terminal 有 Full Disk Access；这里仅作记录。）
+  That is TCC's System Policy, not Unix permission bits (not being in the `operator` group only affects the non-root `EACCES`).
+- Root obtained through `osascript`'s `do shell script ... with administrator privileges` is denied the same way: TCC decides by "responsible process" (the app that made the request), not the binary.
+- Looking at the TCC database (`/Library/Application Support/com.apple.TCC/TCC.db`, system DB) for `kTCCServiceSystemPolicyAllFiles` showed **`com.apple.Terminal` already allowed (auth_value=2)**.
+- Running the same `sudo dd ...` inside a **Terminal.app** window: works. The log shows `uid=0(root)` and `RDONLY/WRONLY/RDWR` on `/dev/rdisk4` all OK.
+- Another TCC trap: a root child process reading `~/Downloads/...img` also gets `Operation not permitted` (Downloads is a protected folder). Fix: `cp -c` (APFS clone — instant, no extra space) to `/Users/Shared/` and write from there. (In this project the root script inside Terminal reads `~/Downloads` directly — not blocked because Terminal has Full Disk Access. Recorded here for reference.)
 
-实现（`steamos-nvidia-usb-macos.sh` 的 `root_or_terminal`）：有 TTY 时 `exec sudo`；没有 TTY（IDE/agent）时生成一个 `.command` 用 `open -a Terminal` 打开，等待它的 rc 文件并把 `tee` 的日志回显到当前终端。若 Terminal 也没权限（其他机器），脚本会探测并提示去「系统设置 → 隐私与安全性 → 完全磁盘访问权限」授权。
+Implementation (`root_or_terminal` in `steamos-nvidia-usb-macos.sh`): with a TTY, `exec sudo`; without a TTY (IDE/agent), generate a `.command` file, open it with `open -a Terminal`, wait for its rc file, and mirror the `tee`d log to the current terminal. If Terminal lacks the permission too (other machines), the script probes it and prints the System Settings → Privacy & Security → Full Disk Access instructions.
 
-## 4. 写完盘后整盘 sha256 不一致（Spotlight 元数据）
+## 4. Whole-disk sha256 mismatch after writing (Spotlight metadata)
 
-- `dd` 报告 `8120172544 bytes transferred in 343.642132 secs (23629735 bytes/sec)`，退出码 0；分区表已是 SteamOS 布局（esp / efi-A / rootfs-A / var-A / home + 22.9 GB 空闲）。
-- 但回读前 8,120,172,544 字节的 sha256 与镜像不同。
-- 原因：写完后 macOS 的 DiskArbitration 自动挂载了 `efi-A` 分区（`/dev/disk4s2`，卷名 `efi`，FAT32，`mount` 显示 `fskit` 文件系统驱动），Spotlight / fseventsd 立刻写入了 `.Spotlight-V100/` 和 `.fseventsd/`。
-- 处理后验证：
-  - 原 efi 分区里的 6 个文件（`EFI/steamos/grub.cfg`、`EFI/steamos/grubx64.efi`、`SteamOS/partsets/{A,all,self,shared}`）sha256 与镜像里 `efi-A` 分区中的文件逐一相同；
-  - 删除 `.Spotlight-V100`、`.fseventsd` 并 `diskutil unmountDisk force`；
-  - 以 64 MiB（含 GPT + esp）与 `[192 MiB, 末尾)`（rootfs-A + var-A + home）两个区间分别计算 sha256，U 盘与镜像完全一致。
-- 分区偏移（从镜像 GPT 解析，`lib/verify_flash.py` 也是同样解析）：
+- `dd` reported `8120172544 bytes transferred in 343.642132 secs (23629735 bytes/sec)`, exit code 0; the partition table is already the SteamOS layout (esp / efi-A / rootfs-A / var-A / home + 22.9 GB free).
+- But the sha256 of the first 8,120,172,544 bytes read back differed from the image.
+- Cause: after the write, macOS DiskArbitration auto-mounted the `efi-A` partition (`/dev/disk4s2`, volume name `efi`, FAT32, mounted with the `fskit` filesystem driver) and Spotlight / fseventsd immediately wrote `.Spotlight-V100/` and `.fseventsd/`.
+- After handling it:
+  - The 6 original files in the efi partition (`EFI/steamos/grub.cfg`, `EFI/steamos/grubx64.efi`, `SteamOS/partsets/{A,all,self,shared}`) have sha256 values identical to the same files in the image's `efi-A` partition;
+  - Remove `.Spotlight-V100` and `.fseventsd`, then `diskutil unmountDisk force`;
+  - sha256 over two ranges — 64 MiB (GPT + esp) and `[192 MiB, end)` (rootfs-A + var-A + home) — matches the image exactly.
+- Partition offsets (parsed from the image GPT; `lib/verify_flash.py` parses the same way):
 
-  | # | 名称 | 起始字节 | 大小 | 类型 |
+  | # | Name | Start byte | Size | Type |
   |---|---|---|---|---|
   | 1 | esp | 17,408 | 67,091,456 | EFI System |
   | 2 | efi-A | 67,108,864 | 134,217,728 | Microsoft Basic Data (FAT32) |
@@ -107,12 +109,12 @@ dd: /dev/rdisk4: Operation not permitted
   | 4 | var-A | 5,704,253,440 | 268,435,456 | Linux /var |
   | 5 | home | 5,972,688,896 | 2,147,466,752 | Linux /home (ext4) |
 
-- `lib/verify_flash.py` 的逻辑：先比整盘 sha256；不一致时，只对「长得像 FAT 的 GPT 分区」尝试排除该分区对比其余全部字节（`flash` 会把清理过的分区号作为 `--exclude` 提示传进去，避免多扫几遍 8 GB）。通过则打印说明。
+- The logic in `lib/verify_flash.py`: compare the whole-disk sha256 first; if it differs, try excluding each GPT partition that looks like FAT and compare every byte outside it (`flash` passes the cleaned partition number as an `--exclude` hint to avoid scanning 8 GB several times). If that matches, print the explanation.
 
-## 5. 其他
+## 5. Miscellaneous
 
-- **loop 设备 AUTOCLEAR**：脚本跑完 `losetup -d /dev/loop0` 返回 0，但 `losetup -l` 仍显示 `AUTOCLEAR 1` 且 backing file 为 `(deleted)`；VM 重启后自动释放，不影响使用。
-- **Arch Linux ARM 云镜像的 keyring**：月度镜像的 keyring 可能过期。`lima/provision.sh` 先临时关签名校验装最新 `archlinuxarm-keyring`，`pacman-key --init && --populate`，再 `pacman -Su`，最后恢复 `pacman.conf`；升级内核后脚本会重启一次 VM。
-- **下载**：Valve 的 `steamdeck-images.steamos.cloud` 支持 Range。单连接中途会断（`curl: (18) end of response with ... bytes missing`），改用 6 条连接按剩余区间分片 + 各自断点续传；最终校验 size 与 sha256。
-- **`limactl copy`**：8.1 GB 镜像从 VM 拷回主机约 40 秒（约 200 MB/s）。
-- **`log` 是 zsh 内建命令**：在 zsh 里要写 `/usr/bin/log show ...` 才能看统一日志（踩过）。
+- **Loop device AUTOCLEAR**: after the script's `losetup -d /dev/loop0` (exit 0), `losetup -l` still showed `AUTOCLEAR 1` with the backing file as `(deleted)`; a VM restart releases it. Does not affect usage.
+- **Arch Linux ARM cloud image keyring**: the monthly image's keyring can be stale. `lima/provision.sh` temporarily turns off signature checks to install the current `archlinuxarm-keyring`, runs `pacman-key --init && --populate`, then `pacman -Su`, and restores `pacman.conf`; after a kernel upgrade the script restarts the VM once.
+- **Download**: Valve's `steamdeck-images.steamos.cloud` supports Range. Single connections drop mid-way (`curl: (18) end of response with ... bytes missing`), so the downloader uses 6 connections over the remaining ranges with per-chunk resume, and finally verifies size + sha256.
+- **`limactl copy`**: copying the 8.1 GB image out of the VM took ~40 s (~200 MB/s).
+- **`log` is a zsh builtin**: in zsh you must write `/usr/bin/log show ...` to read the unified log.
